@@ -1,0 +1,7 @@
+test_out/
+*.nii
+*.nii.gz
+*.png
+*.json
+__pycache__/
+*.pyc
