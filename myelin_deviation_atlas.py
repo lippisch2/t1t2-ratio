@@ -203,18 +203,16 @@ def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title,
     if deviation_mode == "ratio":
         lines = [
             f"anchor (p{stats['anchor_pct']}) = {stats['anchor_subject']:.3f}",
-            f"brain {stats['brain_ml']:.0f} mL | WM {stats['wm_ml']:.0f} | "
-            f"deep WM {stats['deep_wm_ml']:.0f} mL",
+            f"brain {stats['brain_ml']:.0f} mL | deep WM {stats['deep_wm_ml']:.0f} mL",
             f"mean deviation ratio: {stats['mean_dev']:.3f} | "
-            f"pct WM below atlas ratio=1: {stats['pct_below']:.1f}%",
+            f"pct brain below atlas ratio=1: {stats['pct_below']:.1f}%",
         ]
     else:
         lines = [
             f"anchor (p{stats['anchor_pct']}) = {stats['anchor_subject']:.3f}",
-            f"brain {stats['brain_ml']:.0f} mL | WM {stats['wm_ml']:.0f} | "
-            f"deep WM {stats['deep_wm_ml']:.0f} mL",
+            f"brain {stats['brain_ml']:.0f} mL | deep WM {stats['deep_wm_ml']:.0f} mL",
             f"mean deviation: {stats['mean_dev']:.3f} | "
-            f"pct WM below atlas: {stats['pct_below']:.1f}%",
+            f"pct brain below atlas: {stats['pct_below']:.1f}%",
         ]
     for i, line in enumerate(lines):
         dr.text((10, y + 14 * i), line, fill="white")
@@ -228,7 +226,9 @@ def main():
     )
     ap.add_argument("--ratio", required=True,
                     help="Subject T1/T2 ratio NIfTI")
-    ap.add_argument("--wm", required=True, help="Subject WM mask NIfTI")
+    ap.add_argument("--wm", default=None,
+                    help="Subject WM mask NIfTI (optional; if omitted, whole "
+                         "brain p95 is used as anchor)")
     ap.add_argument("--brain", required=True, help="Subject brain mask NIfTI")
     ap.add_argument("--atlas", required=True,
                     help="Myelin water atlas NIfTI (already in MNI space)")
@@ -252,15 +252,23 @@ def main():
 
     # ---- load subject images
     ratio_im = load_sitk(args.ratio)
-    wm_im = load_sitk(args.wm)
     brain_im = load_sitk(args.brain)
 
     ratio_a = sitk_to_np(ratio_im)
-    wm_a = sitk_to_np(wm_im) > 0.5
     brain_a = sitk_to_np(brain_im) > 0.5
     spacing = ratio_im.GetSpacing()
     spacing_zyx = (spacing[2], spacing[1], spacing[0])
     vox_ml = float(np.prod(spacing)) / 1000.0
+
+    # Optional WM mask for anchoring (if omitted, whole-brain p95 is used
+    # which naturally selects high-ratio WM voxels)
+    if args.wm and os.path.isfile(args.wm):
+        wm_im = load_sitk(args.wm)
+        wm_a = sitk_to_np(wm_im) > 0.5
+        use_wm_mask = True
+    else:
+        wm_a = brain_a.copy()  # use whole brain as anchor mask
+        use_wm_mask = False
 
     # ---- load atlas (already in MNI space)
     atlas_im = load_sitk(args.atlas)
@@ -276,24 +284,28 @@ def main():
                                                 spacing_zyx=spacing_zyx)
     ratio_subj_norm = normalize_ratio(ratio_a, anchor_subj, wm_a, brain_a)
 
-    # ---- register subject ratio + WM + brain to atlas (MNI) space
+    # ---- register subject ratio + brain to atlas (MNI) space
     tx_ratio = rigid_register(ratio_im, atlas_im)
-    tx_wm = rigid_register(wm_im, atlas_im)
     tx_brain = rigid_register(brain_im, atlas_im)
 
     # ---- resample to atlas/MNI space
     ratio_subj_mni = resample_image(ratio_im, atlas_im, tx_ratio,
                                     interpolator=sitk.sitkLinear)
-    wm_mni = resample_image(wm_im, atlas_im, tx_wm,
-                            interpolator=sitk.sitkNearestNeighbor,
-                            default=0, pixeltype=sitk.sitkFloat32) > 0.5
     brain_mni = resample_image(brain_im, atlas_im, tx_brain,
                                interpolator=sitk.sitkNearestNeighbor,
                                default=0, pixeltype=sitk.sitkFloat32) > 0.5
 
     ratio_subj_mni_a = sitk_to_np(ratio_subj_mni)
-    wm_mni_a = sitk_to_np(wm_mni) > 0.5
     brain_mni_a = sitk_to_np(brain_mni) > 0.5
+
+    # Resample WM mask to MNI if available (for anchoring reference)
+    if use_wm_mask:
+        wm_mni = resample_image(wm_im, atlas_im, tx_wm,
+                                interpolator=sitk.sitkNearestNeighbor,
+                                default=0, pixeltype=sitk.sitkFloat32) > 0.5
+        wm_mni_a = sitk_to_np(wm_mni) > 0.5
+    else:
+        wm_mni_a = brain_mni_a.copy()
 
     # ---- anchor + normalization in MNI space
     mni_spacing = atlas_im.GetSpacing()
@@ -314,7 +326,7 @@ def main():
     # ---- deviation in MNI space
     deviation_mni = np.zeros_like(ratio_subj_mni_norm)
     deviation_mni[~brain_mni_a] = np.nan
-    valid = wm_mni_a & brain_mni_a & atlas_brain
+    valid = brain_mni_a & atlas_brain
     if args.deviation_mode == "ratio":
         # subject_norm / atlas_norm : >1 = more myelin than atlas, <1 = less
         atlas_norm_safe = np.where(atlas_norm > 0, atlas_norm, np.nan)
@@ -339,8 +351,8 @@ def main():
     deviation_orig = sitk_to_np(dev_orig)
     deviation_orig[~brain_a] = np.nan
 
-    # ---- stats (on MNI-space WM overlap)
-    dev_vals = deviation_mni[wm_mni_a & brain_mni_a & atlas_brain]
+    # ---- stats (on MNI-space brain overlap)
+    dev_vals = deviation_mni[brain_mni_a & atlas_brain]
     dev_vals = dev_vals[np.isfinite(dev_vals)]
     if args.deviation_mode == "ratio":
         below_thresh = 1.0
@@ -363,9 +375,10 @@ def main():
         "anchor_atlas": round(anchor_atlas, 4),
         "deep_wm_ml": round(float(deep_wm_subj.sum() * vox_ml), 1),
         "brain_ml": round(float(brain_a.sum() * vox_ml), 1),
-        "wm_ml": round(float(wm_a.sum() * vox_ml), 1),
+        "wm_ml": round(float(wm_a.sum() * vox_ml), 1) if use_wm_mask else None,
         "wm_ml_mni": round(float(wm_mni_a.sum()
-                    * float(np.prod(atlas_spacing)) / 1000.0), 1),
+                    * float(np.prod(atlas_spacing)) / 1000.0), 1)
+                    if use_wm_mask else None,
         "has_mni": True,
         "mni_registered": True,
         "deviation_mode": args.deviation_mode,
@@ -376,13 +389,13 @@ def main():
     print(f"subject anchor p{args.anchor_pct} = {anchor_subj:.3f}")
     print(f"subject anchor (MNI) = {anchor_subj_mni:.3f}")
     print(f"atlas anchor p{args.anchor_pct} = {anchor_atlas:.3f}")
-    print(f"deep WM = {stats['deep_wm_ml']:.0f} mL")
+    print(f"anchor mask voxels = {stats['deep_wm_ml']:.0f} mL")
     if args.deviation_mode == "ratio":
         print(f"mean deviation (ratio) = {stats['mean_dev']:.3f}")
-        print(f"pct WM below atlas ratio=1 = {stats['pct_below']:.1f}%")
+        print(f"pct brain below atlas ratio=1 = {stats['pct_below']:.1f}%")
     else:
         print(f"mean deviation = {stats['mean_dev']:.3f}")
-        print(f"pct WM below atlas = {stats['pct_below']:.1f}%")
+        print(f"pct brain below atlas = {stats['pct_below']:.1f}%")
 
     # ---- save outputs
     def save(name, arr, ref_im_obj=None):
