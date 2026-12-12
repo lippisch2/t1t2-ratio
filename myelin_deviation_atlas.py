@@ -134,7 +134,8 @@ def smooth_deviation(deviation, wm, brain, spacing_zyx, fwhm_mm=4.0):
     return sm
 
 
-def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title):
+def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title,
+            deviation_mode="subtract"):
     zz = int(np.argmax(brain.sum(axis=(0, 1))))
     yy = int(np.argmax(brain.sum(axis=(0, 2))))
     xx = int(np.argmax(brain.sum(axis=(1, 2))))
@@ -148,14 +149,24 @@ def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title):
     dr = ImageDraw.Draw(canvas)
     dr.text((10, 8), title, fill="white")
 
-    # Diverging colormap limits for deviation (symmetric around 0)
+    # Diverging colormap: centered at 0 for subtract, at 1.0 for ratio
     dev_vals = deviation[wm & brain]
     dev_vals = dev_vals[np.isfinite(dev_vals)]
-    if dev_vals.size > 0:
-        dev_abs = max(abs(np.percentile(dev_vals, 2)),
-                      abs(np.percentile(dev_vals, 98)))
+    if deviation_mode == "ratio":
+        center = 1.0
+        if dev_vals.size > 0:
+            # Symmetric around 1.0 in log-ish space: use linear distance from 1
+            dev_abs = max(abs(np.percentile(dev_vals, 2) - center),
+                          abs(np.percentile(dev_vals, 98) - center))
+        else:
+            dev_abs = 0.5
     else:
-        dev_abs = 1.0
+        center = 0.0
+        if dev_vals.size > 0:
+            dev_abs = max(abs(np.percentile(dev_vals, 2)),
+                          abs(np.percentile(dev_vals, 98)))
+        else:
+            dev_abs = 1.0
 
     rows = [("Ratio norm (WM≈1)", ratio_norm, False),
             (f"Deviation (±{dev_abs:.2f})", deviation, True)]
@@ -165,7 +176,9 @@ def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title):
                 sl = np.flipud(fn(arr).T)
                 rgb = np.zeros((sl.shape[0], sl.shape[1], 3), dtype=np.uint8)
                 valid = np.isfinite(sl)
-                clipped = np.clip(sl, -dev_abs, dev_abs)
+                # Map to [-dev_abs, +dev_abs] relative to center
+                shifted = sl - center
+                clipped = np.clip(shifted, -dev_abs, dev_abs)
                 with np.errstate(invalid='ignore'):
                     norm = (clipped + dev_abs) / (2 * dev_abs)
                 norm = np.clip(norm, 0, 1)
@@ -187,13 +200,22 @@ def make_qc(fname, ratio_norm, deviation, wm, brain, stats, title):
             canvas.paste(im, (x, y))
             dr.text((x + 5, y + 3), f"{lab} {vname}", fill="yellow")
     y = 40 + 2 * (tile + pad) + 6
-    lines = [
-        f"anchor (p{stats['anchor_pct']}) = {stats['anchor_subject']:.3f}",
-        f"brain {stats['brain_ml']:.0f} mL | WM {stats['wm_ml']:.0f} | "
-        f"deep WM {stats['deep_wm_ml']:.0f} mL",
-        f"mean deviation: {stats['mean_dev']:.3f} | "
-        f"pct WM below atlas: {stats['pct_below']:.1f}%",
-    ]
+    if deviation_mode == "ratio":
+        lines = [
+            f"anchor (p{stats['anchor_pct']}) = {stats['anchor_subject']:.3f}",
+            f"brain {stats['brain_ml']:.0f} mL | WM {stats['wm_ml']:.0f} | "
+            f"deep WM {stats['deep_wm_ml']:.0f} mL",
+            f"mean deviation ratio: {stats['mean_dev']:.3f} | "
+            f"pct WM below atlas ratio=1: {stats['pct_below']:.1f}%",
+        ]
+    else:
+        lines = [
+            f"anchor (p{stats['anchor_pct']}) = {stats['anchor_subject']:.3f}",
+            f"brain {stats['brain_ml']:.0f} mL | WM {stats['wm_ml']:.0f} | "
+            f"deep WM {stats['deep_wm_ml']:.0f} mL",
+            f"mean deviation: {stats['mean_dev']:.3f} | "
+            f"pct WM below atlas: {stats['pct_below']:.1f}%",
+        ]
     for i, line in enumerate(lines):
         dr.text((10, y + 14 * i), line, fill="white")
     canvas.save(fname)
@@ -214,9 +236,13 @@ def main():
                     help="Percentile for anchor within deep WM (default 95)")
     ap.add_argument("--anchor-erode-mm", type=float, default=3.0,
                     help="Erosion mm for deep WM mask (default 3)")
-    ap.add_argument("--smooth-fwhm", type=float, default=4.0,
+    ap.add_argument("--smooth-fwhm", type=float, default=0.0,
                     help="Gaussian smoothing FWHM in mm for deviation map "
-                         "(default 4, 0=off)")
+                         "(default 0 = no smoothing)")
+    ap.add_argument("--deviation-mode", default="subtract",
+                    choices=["subtract", "ratio"],
+                    help="Deviation mode: 'subtract' = subject_norm - atlas_norm "
+                         "(default), 'ratio' = subject_norm / atlas_norm")
     ap.add_argument("--out", default="./deviation_out", help="output directory")
     ap.add_argument("--name", default="pair", help="output name prefix")
     args = ap.parse_args()
@@ -289,7 +315,14 @@ def main():
     deviation_mni = np.zeros_like(ratio_subj_mni_norm)
     deviation_mni[~brain_mni_a] = np.nan
     valid = wm_mni_a & brain_mni_a & atlas_brain
-    deviation_mni[valid] = (ratio_subj_mni_norm[valid] - atlas_norm[valid])
+    if args.deviation_mode == "ratio":
+        # subject_norm / atlas_norm : >1 = more myelin than atlas, <1 = less
+        atlas_norm_safe = np.where(atlas_norm > 0, atlas_norm, np.nan)
+        deviation_mni[valid] = (ratio_subj_mni_norm[valid] /
+                                atlas_norm_safe[valid])
+    else:
+        # subject_norm - atlas_norm
+        deviation_mni[valid] = (ratio_subj_mni_norm[valid] - atlas_norm[valid])
 
     # Smooth deviation in MNI space
     deviation_mni = smooth_deviation(deviation_mni, wm_mni_a, brain_mni_a,
@@ -309,6 +342,18 @@ def main():
     # ---- stats (on MNI-space WM overlap)
     dev_vals = deviation_mni[wm_mni_a & brain_mni_a & atlas_brain]
     dev_vals = dev_vals[np.isfinite(dev_vals)]
+    if args.deviation_mode == "ratio":
+        below_thresh = 1.0
+        pct_below = float((dev_vals < below_thresh).mean() * 100) \
+            if dev_vals.size else None
+        mean_dev = round(float(np.median(dev_vals)), 4) if dev_vals.size else None
+        std_dev = round(float(np.std(dev_vals)), 4) if dev_vals.size else None
+    else:
+        below_thresh = 0.0
+        pct_below = float((dev_vals < below_thresh).mean() * 100) \
+            if dev_vals.size else None
+        mean_dev = round(float(np.median(dev_vals)), 4) if dev_vals.size else None
+        std_dev = round(float(np.std(dev_vals)), 4) if dev_vals.size else None
     stats = {
         "ratio": args.ratio,
         "atlas": args.atlas,
@@ -323,17 +368,21 @@ def main():
                     * float(np.prod(atlas_spacing)) / 1000.0), 1),
         "has_mni": True,
         "mni_registered": True,
-        "mean_dev": round(float(np.median(dev_vals)), 4) if dev_vals.size else None,
-        "std_dev": round(float(np.std(dev_vals)), 4) if dev_vals.size else None,
-        "pct_below": round(float((dev_vals < 0).mean() * 100), 1)
-                       if dev_vals.size else None,
+        "deviation_mode": args.deviation_mode,
+        "mean_dev": mean_dev,
+        "std_dev": std_dev,
+        "pct_below": round(pct_below, 1) if pct_below is not None else None,
     }
     print(f"subject anchor p{args.anchor_pct} = {anchor_subj:.3f}")
     print(f"subject anchor (MNI) = {anchor_subj_mni:.3f}")
     print(f"atlas anchor p{args.anchor_pct} = {anchor_atlas:.3f}")
     print(f"deep WM = {stats['deep_wm_ml']:.0f} mL")
-    print(f"mean deviation = {stats['mean_dev']:.3f}")
-    print(f"pct WM below atlas = {stats['pct_below']:.1f}%")
+    if args.deviation_mode == "ratio":
+        print(f"mean deviation (ratio) = {stats['mean_dev']:.3f}")
+        print(f"pct WM below atlas ratio=1 = {stats['pct_below']:.1f}%")
+    else:
+        print(f"mean deviation = {stats['mean_dev']:.3f}")
+        print(f"pct WM below atlas = {stats['pct_below']:.1f}%")
 
     # ---- save outputs
     def save(name, arr, ref_im_obj=None):
@@ -352,7 +401,8 @@ def main():
     make_qc(os.path.join(out, f"qc_deviation_{args.name}.png"),
             ratio_subj_norm, deviation_orig, wm_a, brain_a, stats,
             f"{args.name}: myelin deviation vs atlas (anchor p{args.anchor_pct}"
-            f" = {anchor_subj:.2f})")
+            f" = {anchor_subj:.2f})",
+            deviation_mode=args.deviation_mode)
     print(f"done: {out}")
 
 
