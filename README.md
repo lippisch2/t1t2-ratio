@@ -29,6 +29,7 @@ Optional: install [deepBet](https://github.com/MIC-DKFZ/deepbet) for automated b
 
 **Options:**
 - `--maskgrid` — high-res anatomical image (e.g. MPRAGE) used *only* for brain masking. Binary mask is resampled nearest-neighbor to the computation grid. Recommended when T1/T2 are thick 2D slices.
+- `--no-deepbet` — disable deepbet and use morphological masking instead. deepbet is the default if available.
 - `--grid` — reference/computation grid (default: T1 native space).
 - `--out` — output directory (default `./t1t2_out`).
 - `--name` — output name prefix (default `pair`).
@@ -44,7 +45,7 @@ Optional: install [deepBet](https://github.com/MIC-DKFZ/deepbet) for automated b
 ## Method
 
 1. Rigid registration of T1 and T2 to a common grid (mutual information).
-2. Brain mask via morphological head-mask extraction (computed on a high-res image if `--maskgrid` is given, then resampled nearest-neighbor).
+2. Brain mask via deepbet (default) or morphological head-mask extraction (computed on a high-res image if `--maskgrid` is given, then resampled nearest-neighbor). Use `--no-deepbet` to disable.
 3. WM/GM/CSF tissue classification by k-means on normalized T1/T2 intensity space.
 4. Ratio `T1/T2`, low-frequency shading correction (~12 mm Gaussian), scaled so WM median = 1.
 5. QC montage + stats report.

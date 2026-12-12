@@ -158,6 +158,38 @@ def brain_mask_deepbet(t1_path, out_path):
         return None
 
 
+def brain_mask_deepbet_native(mask_im, out_dir):
+    """Run deepbet on a SimpleITK image and return the boolean brain mask.
+
+    Saves the image to a temp NIfTI, runs deepbet CLI, loads the mask output,
+    and returns a boolean numpy array in the image's native grid.  Returns
+    None if deepbet is unavailable or fails.
+    """
+    exe = shutil.which("deepbet")
+    if exe is None:
+        log("[mask] deepbet not found; using morphological fallback")
+        return None
+    tmp_img = os.path.join(out_dir, "_deepbet_input.nii.gz")
+    tmp_out = os.path.join(out_dir, "_deepbet_output")
+    try:
+        sitk.WriteImage(mask_im, tmp_img)
+        subprocess.run(
+            [exe, "-i", tmp_img, "-o", tmp_out, "--no-gpu"],
+            check=True, capture_output=True, timeout=1800,
+        )
+        mask_path = tmp_out + "_mask.nii.gz"
+        if not os.path.isfile(mask_path):
+            log(f"[mask] deepbet output not found: {mask_path}")
+            return None
+        mask_im_out = sitk.ReadImage(mask_path)
+        mask_arr = sitk.GetArrayFromImage(mask_im_out) > 0.5
+        log(f"[mask] deepbet succeeded: {int(mask_arr.sum())} voxels")
+        return mask_arr
+    except Exception as e:  # noqa: BLE001
+        log(f"[mask] deepbet failed: {e}")
+        return None
+
+
 # ---------------------------------------------------------------------------
 def classify(t1n, t2n, brain, n_classes=3):
     """k-means tissue classification from normalised T1/T2 in brain.
@@ -292,6 +324,8 @@ def main():
     ap.add_argument("--flair", default=None, help="FLAIR for masking (optional)")
     ap.add_argument("--grid", default=None, help="Reference grid NIfTI (optional)")
     ap.add_argument("--maskgrid", default=None, help="High-res image for masking/grid (optional, e.g. MPRAGE)")
+    ap.add_argument("--no-deepbet", action="store_true",
+                    help="Do not use deepbet; fall back to morphological masking")
     ap.add_argument("--out", default="./t1t2_out", help="output directory")
     ap.add_argument("--name", default="pair", help="output name prefix")
     args = ap.parse_args()
@@ -358,17 +392,25 @@ def main():
     t2a = sitk_to_np(t2_g)
     mask_a = sitk_to_np(mask_g)
 
-    # ---- brain mask: compute on mask image's native grid, then
-    #          resample binary mask to computation grid (nearest neighbor)
-    #          to avoid interpolation artifacts on coarse 2D grids -------
-    mask_src = "morphological"
+    # ---- brain mask: deepbet by default, morphological fallback -----------
+    mask_src = "morphological" if args.no_deepbet else "deepbet"
     mask_path = os.path.join(out, "brainmask.nii.gz")
-    mask_a_native = sitk_to_np(mask_im)
-    mask_spacing = mask_im.GetSpacing()  # x, y, z mm
-    mask_spacing_zyx = (mask_spacing[2], mask_spacing[1], mask_spacing[0])
-    brain_native = brain_mask_morphological(mask_a_native, mask_spacing_zyx,
-                                            float(np.prod(mask_spacing)) / 1000.0)
+
+    brain_native = None
+    if not args.no_deepbet:
+        brain_native = brain_mask_deepbet_native(mask_im, out)
+        if brain_native is None:
+            mask_src = "morphological"
+
+    if brain_native is None:
+        # fallback: morphological mask on mask image's native grid
+        mask_a_native = sitk_to_np(mask_im)
+        mask_spacing = mask_im.GetSpacing()  # x, y, z mm
+        mask_spacing_zyx = (mask_spacing[2], mask_spacing[1], mask_spacing[0])
+        brain_native = brain_mask_morphological(mask_a_native, mask_spacing_zyx,
+                                                float(np.prod(mask_spacing)) / 1000.0)
     brain_native = ndimage.binary_fill_holes(brain_native)
+
     # resample binary mask to computation grid using nearest neighbor
     mask_im_native = sitk.GetImageFromArray(brain_native.astype(np.float32))
     mask_im_native.CopyInformation(mask_im)
