@@ -30,15 +30,16 @@ usage() {
 }
 
 # ------------------------------------------------------------------ parse args
-T1=""; T2=""; FLAIR=""; GRID=""; OUT="./t1t2_out"; NAME="pair"
+T1=""; T2=""; FLAIR=""; GRID=""; MASKGRID=""; OUT="./t1t2_out"; NAME="pair"
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --t1)    T1="$2"; shift 2 ;;
-        --t2)    T2="$2"; shift 2 ;;
-        --flair) FLAIR="$2"; shift 2 ;;
-        --grid)  GRID="$2"; shift 2 ;;
-        --out)   OUT="$2"; shift 2 ;;
-        --name)  NAME="$2"; shift 2 ;;
+        --t1)      T1="$2"; shift 2 ;;
+        --t2)      T2="$2"; shift 2 ;;
+        --flair)   FLAIR="$2"; shift 2 ;;
+        --grid)    GRID="$2"; shift 2 ;;
+        --maskgrid) MASKGRID="$2"; shift 2 ;;
+        --out)     OUT="$2"; shift 2 ;;
+        --name)    NAME="$2"; shift 2 ;;
         -h|--help) usage ;;
         *) echo "unknown option: $1" >&2; usage ;;
     esac
@@ -50,6 +51,7 @@ done
 [[ -f "$T2" ]] || { echo "error: T2 not found: $T2" >&2; exit 1; }
 [[ -n "$FLAIR" && ! -f "$FLAIR" ]] && { echo "error: FLAIR not found: $FLAIR" >&2; exit 1; }
 [[ -n "$GRID" && ! -f "$GRID" ]] && { echo "error: grid not found: $GRID" >&2; exit 1; }
+[[ -n "$MASKGRID" && ! -f "$MASKGRID" ]] && { echo "error: maskgrid not found: $MASKGRID" >&2; exit 1; }
 
 # ------------------------------------------------------------------ dependencies
 command -v python3 >/dev/null 2>&1 || { echo "error: python3 not found" >&2; exit 1; }
@@ -64,11 +66,13 @@ mkdir -p "$OUT"
 CMD=(python3 "$PY" --t1 "$T1" --t2 "$T2" --out "$OUT" --name "$NAME")
 [[ -n "$FLAIR" ]] && CMD+=(--flair "$FLAIR")
 [[ -n "$GRID" ]]  && CMD+=(--grid "$GRID")
+[[ -n "$MASKGRID" ]] && CMD+=(--maskgrid "$MASKGRID")
 
 echo "[t1t2_ratio] T1=$T1"
 echo "[t1t2_ratio] T2=$T2"
 [[ -n "$FLAIR" ]] && echo "[t1t2_ratio] FLAIR=$FLAIR"
 [[ -n "$GRID" ]]  && echo "[t1t2_ratio] GRID=$GRID"
+[[ -n "$MASKGRID" ]] && echo "[t1t2_ratio] MASKGRID=$MASKGRID"
 echo "[t1t2_ratio] OUT=$OUT  NAME=$NAME"
 echo "----------------------------------------------------------------------"
 "${CMD[@]}"

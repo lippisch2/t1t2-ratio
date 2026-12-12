@@ -102,11 +102,11 @@ def gradient_ncc(a, b, mask, spacing_zyx):
 
 # ---------------------------------------------------------------------------
 def brain_mask_morphological(a, spacing_zyx, vox_ml):
-    """Fallback brain mask: head mask -> erode -> largest CC -> dilate."""
+    """Fallback brain mask: head mask -> modest erode -> largest CC -> dilate."""
     nz = a[a > 0]
     if nz.size == 0:
         fail("no nonzero voxels in input; cannot build mask")
-    thr = np.percentile(nz, 65)
+    thr = np.percentile(nz, 74)
     head = ndimage.binary_fill_holes(
         ndimage.binary_opening(a > thr, iterations=2)
     )
@@ -115,18 +115,32 @@ def brain_mask_morphological(a, spacing_zyx, vox_ml):
         fail("head masking failed")
     sz = ndimage.sum(head, lab, range(1, k + 1))
     head = lab == (np.argmax(sz) + 1)
+    head = ndimage.binary_closing(head, iterations=2)
+    # erode to strip scalp/skull
     d = ndimage.distance_transform_edt(head, sampling=spacing_zyx)
-    core = d > 15.0
+    core = d > 6.0
     lab, k = ndimage.label(core)
-    if k == 0:
-        core = head  # too aggressive; keep head
-    else:
+    if k > 0:
         sz = ndimage.sum(core, lab, range(1, k + 1))
         core = lab == (np.argmax(sz) + 1)
+    else:
+        core = head
+    # dilate back slightly, fill holes
     dd = ndimage.distance_transform_edt(~core, sampling=spacing_zyx)
     m = (dd <= 4.0) & head
     m = ndimage.binary_fill_holes(ndimage.binary_closing(m, iterations=2))
     return m
+
+
+def csf_mask_from_t1_t2(brain, t1a, t2a):
+    """CSF: dark on T1/MPRAGE (first arg) within brain."""
+    t1b = t1a[brain]
+    t1_thr = np.percentile(t1b, 20)
+    csf = brain & (t1a < t1_thr)
+    # light cleanup only
+    csf = ndimage.binary_opening(csf, iterations=1)
+    csf = ndimage.binary_fill_holes(csf)
+    return csf
 
 
 def brain_mask_deepbet(t1_path, out_path):
@@ -145,10 +159,10 @@ def brain_mask_deepbet(t1_path, out_path):
 
 
 # ---------------------------------------------------------------------------
-def classify(t1n, t2n, brain):
-    """3-class WM/GM/CSF from normalised T1/T2 in brain.
+def classify(t1n, t2n, brain, n_classes=3):
+    """k-means tissue classification from normalised T1/T2 in brain.
 
-    Returns labels (brain voxel order): 0 = WM, 1 = GM, 2 = CSF.
+    Returns labels (brain voxel order): 0 = WM, 1 = GM, 2 = CSF (if n_classes=3).
     """
     v1 = t1n[brain].astype(np.float64)
     v2 = t2n[brain].astype(np.float64)
@@ -158,18 +172,22 @@ def classify(t1n, t2n, brain):
     z2 = (v2 - np.median(v2)) / iqr2
     score = z1 - z2  # WM high, CSF low
     feats = np.stack([z1, z2], axis=1)
-    cent = np.stack(
-        [feats[np.argmin(np.abs(score - q))]
-         for q in np.percentile(score, [10, 50, 90])]
-    )
+    if n_classes == 2:
+        q = np.percentile(score, [25, 75])
+    else:
+        q = np.percentile(score, [10, 50, 90])
+    cent = np.stack([feats[np.argmin(np.abs(score - qi))] for qi in q])
     _, lab = kmeans2(feats, np.asarray(cent, float), minit="matrix",
                      seed=0, iter=100)
-    sizes = np.bincount(lab, minlength=3)
+    sizes = np.bincount(lab, minlength=n_classes)
     if (sizes < 100).any():
-        lab = np.digitize(score, np.percentile(score, [25, 65])).astype(np.int64)
-    med = np.array([np.median(score[lab == k]) for k in range(3)])
-    rank = np.empty(3, int)
-    rank[np.argsort(med)[::-1]] = np.arange(3)
+        if n_classes == 2:
+            lab = np.digitize(score, np.percentile(score, [50])).astype(np.int64)
+        else:
+            lab = np.digitize(score, np.percentile(score, [25, 65])).astype(np.int64)
+    med = np.array([np.median(score[lab == k]) for k in range(n_classes)])
+    rank = np.empty(n_classes, int)
+    rank[np.argsort(med)[::-1]] = np.arange(n_classes)
     lab = rank[lab]
     ratio = v1 / np.clip(v2, 1e-3, None)
     return lab, ratio
@@ -273,6 +291,7 @@ def main():
     ap.add_argument("--t2", required=True, help="T2-weighted NIfTI")
     ap.add_argument("--flair", default=None, help="FLAIR for masking (optional)")
     ap.add_argument("--grid", default=None, help="Reference grid NIfTI (optional)")
+    ap.add_argument("--maskgrid", default=None, help="High-res image for masking/grid (optional, e.g. MPRAGE)")
     ap.add_argument("--out", default="./t1t2_out", help="output directory")
     ap.add_argument("--name", default="pair", help="output name prefix")
     args = ap.parse_args()
@@ -283,25 +302,35 @@ def main():
     t1_im = load_sitk(args.t1)
     t2_im = load_sitk(args.t2)
 
-    # analysis grid: default to T1 (higher-res anatomical reference)
-    ref_is_t1 = (not args.grid)
-    ref_is_t2 = (not args.grid and not ref_is_t1)
+    # analysis grid: default to T1 (native 2D grid avoids destructive
+    # interpolation of thick 2D slices into a thin 3D grid)
     if args.grid:
         ref = load_sitk(args.grid)
-    elif ref_is_t1:
-        ref = t1_im
+        grid_src = "grid"
     else:
-        ref = t2_im
+        ref = t1_im
+        grid_src = "t1"
     ref_np = sitk_to_np(ref)
     sp = ref.GetSpacing()           # x, y, z mm
     spacing_zyx = (sp[2], sp[1], sp[0])
     vox_ml = float(np.prod(sp)) / 1000.0
 
+    # masking image: prefer --maskgrid, fall back to T1.
+    # (grid is for computation only; don't use a thin 3D grid
+    #  for masking thick 2D data)
+    if args.maskgrid:
+        mask_im = load_sitk(args.maskgrid)
+        mask_src_name = "maskgrid"
+    else:
+        mask_im = t1_im
+        mask_src_name = "t1"
+
     # ---- rigid registration to grid ---------------------------------------
     tx_t1 = None
     tx_t2 = None
+    tx_mask = None
     rigid_used = False
-    if ref_is_t1:
+    if grid_src == "t1":
         # grid == T1: register T2 -> T1
         if not np.array_equal(t2_im.GetSize(), t1_im.GetSize()) or \
            not np.allclose(t2_im.GetSpacing(), t1_im.GetSpacing()):
@@ -309,37 +338,50 @@ def main():
             rigid_used = True
         t1_g = t1_im
         t2_g = resample(t2_im, ref, tx_t2)
-    elif ref_is_t2:
-        # grid == T2: register T1 -> T2
-        if not np.array_equal(t1_im.GetSize(), t2_im.GetSize()) or \
-           not np.allclose(t1_im.GetSpacing(), t2_im.GetSpacing()):
-            tx_t1 = _rigid_register(t1_im, t2_im)
-            rigid_used = True
-        t2_g = t2_im
-        t1_g = resample(t1_im, ref, tx_t1)
+        # resample mask image to T1 grid
+        if args.maskgrid:
+            tx_mask = _rigid_register(mask_im, t1_im)
+            mask_g = resample(mask_im, ref, tx_mask)
+        else:
+            mask_g = mask_im
     else:
-        # separate grid: register both
+        # separate grid: register T1, T2, and mask to it
         tx_t1 = _rigid_register(t1_im, ref)
         tx_t2 = _rigid_register(t2_im, ref)
+        tx_mask = _rigid_register(mask_im, ref)
         rigid_used = True
         t1_g = resample(t1_im, ref, tx_t1)
         t2_g = resample(t2_im, ref, tx_t2)
+        mask_g = resample(mask_im, ref, tx_mask)
 
     t1a = sitk_to_np(t1_g)
     t2a = sitk_to_np(t2_g)
+    mask_a = sitk_to_np(mask_g)
 
-    # ---- brain mask (built on grid space) ---------------------------------
+    # ---- brain mask: compute on mask image's native grid, then
+    #          resample binary mask to computation grid (nearest neighbor)
+    #          to avoid interpolation artifacts on coarse 2D grids -------
     mask_src = "morphological"
     mask_path = os.path.join(out, "brainmask.nii.gz")
-    if args.flair:
-        flair_im = load_sitk(args.flair)
-        flair_r = resample(flair_im, ref)
-        brain = brain_mask_morphological(sitk_to_np(flair_r), spacing_zyx, vox_ml)
-    else:
-        brain = brain_mask_morphological(t1a, spacing_zyx, vox_ml)
-    brain = ndimage.binary_fill_holes(brain)
+    mask_a_native = sitk_to_np(mask_im)
+    mask_spacing = mask_im.GetSpacing()  # x, y, z mm
+    mask_spacing_zyx = (mask_spacing[2], mask_spacing[1], mask_spacing[0])
+    brain_native = brain_mask_morphological(mask_a_native, mask_spacing_zyx,
+                                            float(np.prod(mask_spacing)) / 1000.0)
+    brain_native = ndimage.binary_fill_holes(brain_native)
+    # resample binary mask to computation grid using nearest neighbor
+    mask_im_native = sitk.GetImageFromArray(brain_native.astype(np.float32))
+    mask_im_native.CopyInformation(mask_im)
+    brain_mask_resampled = resample(mask_im_native, ref, sitk.Transform(),
+                                    interpolator=sitk.sitkNearestNeighbor,
+                                    default=0, pixeltype=sitk.sitkFloat32)
+    brain = sitk_to_np(brain_mask_resampled) > 0.5
     write_sitk(brain.astype(np.float32), ref, mask_path)
-    log(f"[mask] source={mask_src} volume={brain.sum()*vox_ml:.0f} mL")
+    log(f"[mask] source={mask_src} ({mask_src_name}) volume={brain.sum()*vox_ml:.0f} mL")
+
+    # ---- CSF mask: dark on mask image + bright on T2, inside brain --------
+    csf = csf_mask_from_t1_t2(brain, mask_a, t2a)
+    log(f"[csf] volume={csf.sum()*vox_ml:.0f} mL")
 
     # sanity: gradient NCC between modalities inside brain
     gn = gradient_ncc(t1a, t2a, brain, spacing_zyx)
@@ -351,15 +393,14 @@ def main():
     t1n = t1a / max(m1, 1e-6)
     t2n = t2a / max(m2, 1e-6)
 
-    # ---- tissue classification -------------------------------------------
-    idx = np.argwhere(brain)
-    lab, ratio_vals = classify(t1n, t2n, brain)
+    # ---- tissue classification: WM/GM on non-CSF brain voxels -------------
+    noncsf_brain = brain & ~csf
+    idx = np.argwhere(noncsf_brain)
+    lab, _ = classify(t1n, t2n, noncsf_brain, n_classes=2)
     wm = np.zeros_like(brain, dtype=bool)
     gm = np.zeros_like(brain, dtype=bool)
-    csf = np.zeros_like(brain, dtype=bool)
     wm[tuple(idx.T)] = lab == 0
     gm[tuple(idx.T)] = lab == 1
-    csf[tuple(idx.T)] = lab == 2
 
     # ---- ratio ------------------------------------------------------------
     t2_floor = max(float(np.percentile(t2n[brain], 1)), 1e-6)
@@ -396,7 +437,7 @@ def main():
         "t1": args.t1,
         "t2": args.t2,
         "flair": args.flair,
-        "grid": args.grid or ("t1" if ref_is_t1 else "t2"),
+        "grid": args.maskgrid or args.grid or grid_src,
         "grid_size": list(ref.GetSize()),
         "grid_spacing_mm": [round(float(x), 4) for x in sp],
         "rigid": rigid_used,
